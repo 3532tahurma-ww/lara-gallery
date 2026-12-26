@@ -1,5 +1,5 @@
 // Bump VERSION on every deploy so clients pick up the new app shell.
-const VERSION = 'v8';
+const VERSION = 'v9';
 const SHELL_CACHE = `lg-shell-${VERSION}`;
 const RUNTIME_CACHE = 'lg-runtime';
 const IMG_CACHE = 'lg-images';
@@ -46,11 +46,13 @@ self.addEventListener('fetch', (e) => {
     e.respondWith(handleShare(req));
     return;
   }
+  // The page asks for this when it does not want the photo stored on the device.
+  if (req.cache === 'no-store') return;
   // The local dev server's mock API must always hit the network.
   if (req.method !== 'GET' || url.pathname.startsWith('/api/')) return;
 
   // Photos are stored under unique names, so a cached copy never goes stale.
-  const isLocalPhoto = url.origin === location.origin && url.pathname.includes('/photos/');
+  const isLocalPhoto = url.origin === location.origin && /\/(photos|thumbs)\//.test(url.pathname);
   if (url.hostname.endsWith('githubusercontent.com') || isLocalPhoto) {
     e.respondWith(cacheFirst(req, IMG_CACHE));
   } else if (FONT_HOSTS.includes(url.hostname)) {

@@ -16,7 +16,8 @@ from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
 STORE = ROOT / 'photos'
-IMAGE_RE = re.compile(r'\.(jpe?g|png|gif|webp|avif)$', re.I)
+THUMBS = ROOT / 'thumbs'  # stands in for the separate 'thumbs' branch
+THUMB_RE = re.compile(r'^[0-9a-f]{40}\.svg$')
 REPO_RE = re.compile(r'^/api/repos/[^/]+/[^/]+(?P<rest>/.*)?$')
 
 
@@ -61,9 +62,9 @@ class Handler(SimpleHTTPRequestHandler):
     def authorized(self):
         return self.headers.get('Authorization', '').startswith('Bearer ')
 
-    def entry(self, path):
+    def entry(self, path, root=ROOT):
         data = path.read_bytes()
-        return {'path': path.relative_to(ROOT).as_posix(), 'type': 'blob', 'sha': git_sha(data), 'size': len(data)}
+        return {'path': path.relative_to(root).as_posix(), 'type': 'blob', 'sha': git_sha(data), 'size': len(data)}
 
     def target(self, rest):
         if not rest.startswith('/contents/photos/'):
@@ -81,13 +82,20 @@ class Handler(SimpleHTTPRequestHandler):
             size_kb = sum(p.stat().st_size for p in STORE.rglob('*') if p.is_file()) // 1024 if STORE.exists() else 0
             return self.send_json(200, {'permissions': {'push': self.authorized()}, 'size': size_kb})
         if rest.startswith('/git/trees/'):
-            files = [p for p in STORE.rglob('*') if p.is_file() and IMAGE_RE.search(p.name)] if STORE.exists() else []
-            return self.send_json(200, {'tree': [self.entry(p) for p in files], 'truncated': False})
-        # No real git here: a constant sha stands in for the branch head.
+            thumbs = rest.endswith('/thumbs')
+            folder = THUMBS if thumbs else STORE
+            if thumbs and not folder.exists():
+                return self.send_json(404, {'message': 'Not Found'})
+            files = [p for p in folder.rglob('*') if p.is_file()] if folder.exists() else []
+            return self.send_json(200, {'tree': [self.entry(p, THUMBS if thumbs else ROOT) for p in files], 'truncated': False})
+        # No real git here: the branch name doubles as its commit and tree sha.
+        branch = rest.rsplit('/', 1)[-1]
+        if rest.startswith('/git/ref/') and branch == 'thumbs' and not THUMBS.exists():
+            return self.send_json(404, {'message': 'Not Found'})
         if rest.startswith('/git/ref/'):
-            return self.send_json(200, {'object': {'sha': 'local'}})
+            return self.send_json(200, {'object': {'sha': branch}})
         if rest.startswith('/git/commits/'):
-            return self.send_json(200, {'tree': {'sha': 'local'}})
+            return self.send_json(200, {'tree': {'sha': branch}})
         path = self.target(rest)
         if path and path.is_file():
             content = base64.b64encode(path.read_bytes()).decode()
@@ -116,18 +124,39 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         rest = self.api_route()
-        if rest not in ('/git/trees', '/git/commits'):
+        if rest not in ('/git/trees', '/git/commits', '/git/refs'):
             return self.send_json(404, {'message': 'Not Found'})
         if not self.authorized():
             return self.send_json(401, {'message': 'Bad credentials'})
         body = self.read_body()
         if rest == '/git/trees':
-            # Only deletions (sha: null) are used by the app; they are applied right away.
-            for item in body['tree']:
+            self.apply_tree(body)
+        self.send_json(201, {'sha': body.get('base_tree', 'thumbs')})
+
+    # Changes are applied right away instead of waiting for the commit.
+    def apply_tree(self, body):
+        thumbs = body.get('base_tree', 'thumbs') == 'thumbs'
+        by_sha = {} if thumbs else {git_sha(p.read_bytes()): p for p in STORE.rglob('*') if p.is_file()}
+        writes, removes = [], []
+        for item in body['tree']:
+            if thumbs:
+                path = THUMBS / item['path'] if THUMB_RE.match(item['path']) else None
+            else:
                 path = self.target('/contents/' + item['path'])
-                if item['sha'] is None and path and path.is_file():
-                    self.remove(path)
-        self.send_json(201, {'sha': 'local'})
+            if not path:
+                continue
+            if 'content' in item:
+                writes.append((path, item['content'].encode()))
+            elif item['sha'] is None:
+                removes.append(path)
+            else:
+                writes.append((path, by_sha[item['sha']].read_bytes()))
+        for path, data in writes:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        for path in removes:
+            if path.is_file():
+                self.remove(path)
 
     def do_PATCH(self):
         if not (self.api_route() or '').startswith('/git/refs/'):

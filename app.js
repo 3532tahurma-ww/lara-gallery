@@ -4,6 +4,12 @@ const PHOTO_DIR = 'photos';
 const META_PATH = `${PHOTO_DIR}/albums.json`;
 const MAX_SIDE = 2560;
 const QUALITY = 0.86;
+// Previews live on their own branch, so they do not count towards the GitHub Pages size limit.
+const THUMB_BRANCH = 'thumbs';
+const THUMB_SIDE = 400;
+const THUMB_QUALITY = 0.7;
+const THUMB_BATCH = 40;
+const SLIDE_MS = 4500;
 const IMAGE_RE = /\.(jpe?g|png|gif|webp|avif)$/i;
 const IMG_CACHE = 'lg-images';
 const SHARE_CACHE = 'lg-share';
@@ -29,6 +35,7 @@ const state = {
   photos: readCache('lg-photos', []),
   meta: readCache('lg-meta', {}),
   photoMeta: readCache('lg-photo-meta', {}), // path -> { fav, note }
+  thumbs: new Set(readCache('lg-thumbs', [])), // blob shas that have a preview
   route: 'home', // home | albums | explore | album | favorites
   favOnly: false,
   lbDirty: false, // something changed while the lightbox was open; re-render on close
@@ -45,6 +52,9 @@ const state = {
   index: -1,
   showInfo: false,
   uploading: false,
+  busy: false, // a delete/move/rename commit is running
+  selecting: false,
+  selected: new Set(),
 };
 let config = loadConfig();
 let uploadChain = Promise.resolve();
@@ -74,6 +84,7 @@ function saveCache() {
     localStorage.setItem('lg-photos', JSON.stringify(state.photos));
     localStorage.setItem('lg-meta', JSON.stringify(state.meta));
     localStorage.setItem('lg-photo-meta', JSON.stringify(state.photoMeta));
+    localStorage.setItem('lg-thumbs', JSON.stringify([...state.thumbs]));
   } catch {}
 }
 
@@ -106,6 +117,14 @@ function photoUrl(path) {
     : `https://raw.githubusercontent.com/${config.owner}/${config.repo}/${encodeURIComponent(config.branch)}/${encodePath(path)}`;
 }
 
+// Named after the photo's content, so moving or renaming a photo keeps its preview.
+function thumbUrl(photo) {
+  if (!state.thumbs.has(photo.sha)) return photo.url;
+  return IS_LOCAL
+    ? `${location.origin}/thumbs/${photo.sha}.svg`
+    : `https://raw.githubusercontent.com/${config.owner}/${config.repo}/${THUMB_BRANCH}/${photo.sha}.svg`;
+}
+
 // photos/<name> has no album, photos/<album>/<name> belongs to <album>.
 function toPhoto({ path, sha, size }) {
   const parts = path.split('/');
@@ -135,9 +154,9 @@ const formatSize = (bytes) => {
 const PAGES_LIMIT = 1073741824; // GitHub Pages: published site max 1 GB
 const sizeOf = (photos) => photos.reduce((sum, p) => sum + (p.size || 0), 0);
 
-async function fetchMeta() {
+async function fetchMeta(ref = config.branch) {
   try {
-    const res = await gh(`/contents/${META_PATH}?ref=${encodeURIComponent(config.branch)}`);
+    const res = await gh(`/contents/${META_PATH}?ref=${encodeURIComponent(ref)}`);
     return { data: JSON.parse(b64ToUtf8(res.content)), sha: res.sha };
   } catch (e) {
     if (e.status === 404) return { data: {}, sha: null };
@@ -231,15 +250,22 @@ function metaFailed(e) {
   loadPhotos();
 }
 
+// Resolves to null when the list could not be read, so the known previews are kept.
+const fetchThumbs = () => gh(`/git/trees/${THUMB_BRANCH}?recursive=1`)
+  .then(({ tree }) => new Set(tree.map((i) => i.path.replace(/\.svg$/, ''))))
+  .catch((e) => (e.status === 404 ? new Set() : null));
+
 async function loadPhotos() {
   if (!config.owner || !config.repo) return openSettings();
   const btn = $('#refreshBtn');
   btn.classList.add('spinning');
   try {
-    const [{ tree }, meta] = await Promise.all([
+    const [{ tree }, meta, thumbs] = await Promise.all([
       gh(`/git/trees/${encodeURIComponent(config.branch)}?recursive=1`),
       fetchMeta(),
+      fetchThumbs(),
     ]);
+    if (thumbs) state.thumbs = thumbs;
     state.photos = tree
       .filter((i) => i.type === 'blob' && i.path.startsWith(`${PHOTO_DIR}/`)
         && IMAGE_RE.test(i.path) && i.path.split('/').length <= 3)
@@ -357,6 +383,12 @@ function makeImg(url, alt = '') {
   img.alt = alt;
   img.onload = () => img.classList.add('loaded');
   img.src = url;
+  return img;
+}
+
+function thumbImg(photo, alt = '') {
+  const img = makeImg(thumbUrl(photo), alt);
+  img.onerror = () => { img.onerror = null; img.src = photo.url; };
   return img;
 }
 
@@ -523,6 +555,10 @@ function renderStorage() {
 async function renderStorageDetail() {
   const used = sizeOf(state.photos);
   const avg = state.photos.length ? used / state.photos.length : 0;
+  const missing = missingThumbs().length;
+  $('#stThumbs').textContent = missing ? `${missing} eksik` : 'Hepsi hazır';
+  $('#thumbBtn').hidden = !missing;
+  $('#thumbBtn').textContent = `Eksik ${missing} önizlemeyi oluştur`;
   setMeter($('#stBar').parentElement, used);
   $('#stPhotos').textContent = `${formatSize(used)} · ${state.photos.length} fotoğraf (%${((used / PAGES_LIMIT) * 100).toFixed(1)})`;
   $('#stLeft').textContent = avg
@@ -550,7 +586,7 @@ function albumCard(a) {
   const link = el('a', 'album-card');
   link.href = albumHref(a.name);
   const cover = el('div', 'album-cover');
-  if (a.cover) cover.append(makeImg(a.cover.url, a.label || a.name));
+  if (a.cover) cover.append(thumbImg(a.cover, a.label || a.name));
   else {
     const blank = el('div', 'cover-blank');
     blank.append(Object.assign(new Image(), { src: 'sakura.svg', alt: '' }));
@@ -588,7 +624,7 @@ function renderHome(albums) {
   $('#heroStats').textContent = albums.length
     ? `${albums.length} albüm ve ${state.photos.length} anı seni bekliyor.`
     : 'İlk albümünü oluşturarak başla.';
-  $('#heroCollage').replaceChildren(...state.heroPaths.map((path) => makeImg(photoUrl(path))));
+  $('#heroCollage').replaceChildren(...state.heroPaths.map((path) => thumbImg(state.photos.find((p) => p.path === path))));
   $('#heroCollage').hidden = state.heroPaths.length === 0;
   $('#shuffleBtn').hidden = albums.length < 2;
   $('#memoryBtn').hidden = albumPhotos.length === 0;
@@ -598,7 +634,7 @@ function renderHome(albums) {
   $('#favStrip').replaceChildren(...favs.slice(0, 12).map((p, i) => {
     const b = el('button', 'fav-thumb');
     b.type = 'button';
-    b.append(makeImg(p.url, p.album));
+    b.append(thumbImg(p, p.album));
     b.addEventListener('click', () => openLightbox(i, false, favs));
     return b;
   }));
@@ -671,7 +707,7 @@ function postEl(photo, i) {
 
   const head = el('button', 'post-head');
   head.type = 'button';
-  const avatar = makeImg(album?.cover?.url || photo.url);
+  const avatar = thumbImg(album?.cover || photo);
   avatar.classList.add('avatar');
   const who = el('span', 'post-who');
   who.append(el('b', '', photo.album), el('small', '', album?.category || `${album?.photos.length || 1} fotoğraf`));
@@ -750,6 +786,8 @@ function renderAlbum(albums) {
   $('#albumTitle').textContent = favRoute ? 'Favorilerim' : unsorted ? 'Albümsüz' : name;
   $('#editAlbumBtn').hidden = favRoute || unsorted;
   $('#deleteAlbumBtn').hidden = favRoute || !album;
+  $('#slideBtn').hidden = state.view.length < 2;
+  $('#selectBtn').hidden = !state.view.length;
   $('#backLink').href = favRoute ? '#/' : '#/albums';
   $('#backText').textContent = favRoute ? 'Ana sayfa' : 'Albümler';
   $('#emptyTitle').textContent = favRoute ? 'Henüz favorin yok' : 'Bu albüm henüz boş';
@@ -765,19 +803,73 @@ function renderAlbum(albums) {
     card.style.animationDelay = `${Math.min(i, 12) * 35}ms`;
     const mark = el('span', 'card-fav');
     mark.innerHTML = HEART;
-    card.append(makeImg(photo.url, caption(photo) || photo.album), mark);
+    card.append(thumbImg(photo, caption(photo) || photo.album), mark);
     if (caption(photo)) card.append(el('time', '', caption(photo)));
     if (noteOf(photo)) card.append(el('p', 'card-note', noteOf(photo)));
+    // While selecting, a tap picks the photo instead of opening it.
+    card.addEventListener('click', (e) => {
+      if (!state.selecting) return;
+      e.stopImmediatePropagation();
+      toggleSelected(photo.path);
+    }, { capture: true });
     onTaps(card, () => openLightbox(i), () => {
       burst(card);
       setFav(photo, true);
     });
     const wrap = el('div', 'card-wrap');
-    wrap.append(card, deleteButton('Fotoğrafı sil', () => deletePhoto(photo)));
+    wrap.dataset.path = photo.path;
+    const check = el('span', 'card-check');
+    check.innerHTML = '<svg class="i" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+    wrap.append(card, check, deleteButton('Fotoğrafı sil', () => deletePhotos([photo])));
     return wrap;
   }));
   $('#empty').hidden = state.view.length > 0;
+  updateSelection();
 }
+
+/* ---------- Multi-select ---------- */
+
+function setSelecting(on) {
+  state.selecting = on;
+  state.selected.clear();
+  updateSelection();
+}
+
+function toggleSelected(path) {
+  if (!state.selected.delete(path)) state.selected.add(path);
+  updateSelection();
+}
+
+const selectedPhotos = () => state.view.filter((p) => state.selected.has(p.path));
+
+function updateSelection() {
+  if (state.selecting && !state.view.length) state.selecting = false;
+  const visible = new Set(state.view.map((p) => p.path));
+  for (const path of state.selected) if (!visible.has(path)) state.selected.delete(path);
+  document.body.classList.toggle('selecting', state.selecting);
+  document.querySelectorAll('.card-wrap').forEach((w) => {
+    const on = state.selected.has(w.dataset.path);
+    w.classList.toggle('selected', on);
+    if (state.selecting) w.firstElementChild.setAttribute('aria-pressed', on);
+    else w.firstElementChild.removeAttribute('aria-pressed');
+  });
+  const n = state.selected.size;
+  $('#selectBar').hidden = !state.selecting;
+  $('#selectCount').textContent = n ? `${n} seçildi` : 'Fotoğraf seç';
+  $('#selAll').classList.toggle('active', n > 0 && n === state.view.length);
+  for (const id of ['#selMove', '#selDownload', '#selDelete']) $(id).disabled = !n;
+}
+
+$('#selectBtn').addEventListener('click', () => setSelecting(!state.selecting));
+$('#selClose').addEventListener('click', () => setSelecting(false));
+$('#selAll').addEventListener('click', () => {
+  if (state.selected.size === state.view.length) state.selected.clear();
+  else state.view.forEach((p) => state.selected.add(p.path));
+  updateSelection();
+});
+$('#selMove').addEventListener('click', async () => { if (await movePhotos(selectedPhotos())) setSelecting(false); });
+$('#selDelete').addEventListener('click', async () => { if (await deletePhotos(selectedPhotos())) setSelecting(false); });
+$('#selDownload').addEventListener('click', () => downloadPhotos(selectedPhotos()));
 
 // The line under the album title; refreshed on its own after a heart so the grid is not rebuilt.
 function renderAlbumMeta(all, album, favCount) {
@@ -823,12 +915,11 @@ function openAlbumDialog(name = null, onCreated = null) {
   const info = (name && state.meta[name]) || {};
   $('#albumDialogTitle').textContent = name ? 'Albümü düzenle' : 'Yeni albüm';
   f.name.value = name || '';
-  f.name.readOnly = !!name;
   f.category.value = info.category || '';
   f.tags.value = (info.tags || []).join(', ');
   renderTagSuggest();
   $('#albumDialog').showModal();
-  (name ? f.category : f.name).focus();
+  f.name.focus();
 }
 
 function renderTagSuggest() {
@@ -860,13 +951,21 @@ $('#deleteAlbumBtn').addEventListener('click', () => deleteAlbum(state.album));
 $('#albumForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = e.target.elements;
-  const name = editing ?? cleanName(f.name.value);
+  const from = editing;
+  const name = f.name.value === from ? from : cleanName(f.name.value);
   if (!name) return toast('Geçerli bir albüm adı yaz');
-  if (!editing && albumList().some((a) => norm(a.name) === norm(name))) return toast('Bu isimde bir albüm zaten var');
+  if (albumList().some((a) => a.name !== from && norm(a.name) === norm(name))) return toast('Bu isimde bir albüm zaten var');
   const info = { category: f.category.value.trim().slice(0, 30), tags: parseTags(f.tags.value) };
   const submit = e.target.querySelector('[type=submit]');
   submit.disabled = true;
   try {
+    if (from && from !== name) {
+      if (!await renameAlbum(from, name, info)) return;
+      $('#albumDialog').close();
+      location.replace(albumHref(name));
+      toast(`Albümün adı “${name}” oldu`);
+      return;
+    }
     await updateMeta((d) => setAlbumMeta(d, name, info), { delay: 0 });
     const done = onAlbumCreated;
     onAlbumCreated = null;
@@ -921,6 +1020,103 @@ const toBase64 = (blob) => new Promise((resolve, reject) => {
   reader.readAsDataURL(blob);
 });
 
+/* ---------- Previews ---------- */
+
+// An SVG wrapper is plain text, so many previews fit into a single commit.
+async function makeThumb(blob) {
+  const img = await loadImage(blob);
+  const scale = Math.min(1, THUMB_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+  const w = Math.max(1, Math.round(img.naturalWidth * scale));
+  const h = Math.max(1, Math.round(img.naturalHeight * scale));
+  const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(img, 0, 0, w, h);
+  const encode = (type) => new Promise((r) => canvas.toBlob(r, type, THUMB_QUALITY));
+  let small = await encode('image/webp');
+  if (small?.type !== 'image/webp') small = await encode('image/jpeg'); // Safari cannot write WebP
+  if (!small) throw new Error('Önizleme oluşturulamadı');
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`
+    + `<image width="${w}" height="${h}" href="data:${small.type};base64,${await toBase64(small)}"/></svg>`;
+}
+
+// thumbs: [[sha, svg], ...]
+async function saveThumbs(thumbs) {
+  if (!thumbs.length) return;
+  await commitFiles(`Add ${thumbs.length} previews`, (files) => [...new Map(thumbs)]
+    .filter(([sha]) => !files.has(`${sha}.svg`))
+    .map(([sha, content]) => ({ path: `${sha}.svg`, mode: '100644', type: 'blob', content })), THUMB_BRANCH);
+  for (const [sha] of thumbs) state.thumbs.add(sha);
+  saveCache();
+}
+
+const missingThumbs = () => [...new Map(state.photos.filter((p) => !state.thumbs.has(p.sha)).map((p) => [p.sha, p])).values()];
+
+// Reads a photo without filling the device cache; the site's own copy avoids raw.githubusercontent limits.
+async function readPhoto(photo) {
+  const cached = 'caches' in window && await (await caches.open(IMG_CACHE)).match(photo.url, { ignoreVary: true });
+  if (cached) return cached.blob();
+  for (const url of [new URL(encodePath(photo.path), location.origin + location.pathname).href, photo.url]) {
+    const res = await fetch(url, { cache: 'no-store' }).catch(() => null);
+    if (res?.ok) return res.blob();
+  }
+  throw new Error('Fotoğraf okunamadı');
+}
+
+const keepAwake = () => navigator.wakeLock?.request('screen').catch(() => null);
+
+function buildThumbs() {
+  if (!config.token) return toast('Önizleme oluşturmak için token gir');
+  if (isBusy()) return;
+  $('#settings').close();
+  uploadChain = uploadChain.then(runThumbs);
+}
+
+// Saves after every batch, so an interrupted run continues where it stopped.
+async function runThumbs() {
+  const todo = missingThumbs();
+  let done = 0;
+  let failed = 0;
+  state.uploading = true;
+  $('#queue').hidden = false;
+  const progress = () => {
+    $('#queueText').textContent = `Önizlemeler hazırlanıyor… ${done} / ${todo.length} (sayfayı kapatma)`;
+    $('#queueBar').style.width = `${(done / todo.length) * 100}%`;
+  };
+  progress();
+  const lock = await keepAwake();
+  try {
+    for (let i = 0; i < todo.length; i += THUMB_BATCH) {
+      const batch = todo.slice(i, i + THUMB_BATCH);
+      const thumbs = [];
+      const worker = async () => {
+        for (let p = batch.shift(); p; p = batch.shift()) {
+          try {
+            thumbs.push([p.sha, await makeThumb(await readPhoto(p))]);
+          } catch (e) {
+            console.error(p.path, e);
+            failed++;
+          }
+          done++;
+          progress();
+        }
+      };
+      await Promise.all([worker(), worker(), worker(), worker()]);
+      await saveThumbs(thumbs);
+    }
+    toast(failed ? `Bitti, ${failed} fotoğrafın önizlemesi oluşturulamadı` : 'Önizlemeler hazır');
+  } catch (e) {
+    toast(`Önizlemeler yarıda kaldı: ${errorText(e)}`);
+  } finally {
+    lock?.release().catch(() => {});
+    $('#queue').hidden = true;
+    state.uploading = false;
+    render();
+  }
+}
+
 /* ---------- Album picker ---------- */
 
 let pickResolve = null;
@@ -941,7 +1137,7 @@ function pickAlbum(title, exclude = null) {
     const items = albumList().filter((a) => a.name !== exclude).map((a) => {
       const b = el('button', 'pick-item');
       b.type = 'button';
-      if (a.cover) b.append(Object.assign(makeImg(a.cover.url), { loading: 'eager' }));
+      if (a.cover) b.append(Object.assign(thumbImg(a.cover), { loading: 'eager' }));
       else b.append(el('span', 'pick-blank', '·'));
       const text = el('span');
       text.append(el('b', '', a.name), el('small', '', [`${a.photos.length} fotoğraf`, a.category].filter(Boolean).join(' · ')));
@@ -969,6 +1165,7 @@ $('#pickDialog').addEventListener('close', () => finishPick(null));
 async function uploadFiles(fileList) {
   const files = [...fileList].filter((f) => f.type.startsWith('image/') || IMAGE_RE.test(f.name));
   if (!files.length) return;
+  if (state.busy) return toast('Önce süren işlemin bitmesini bekle');
   if (!config.token) {
     toast('Yüklemek için önce ayarlardan token gir');
     return openSettings();
@@ -988,6 +1185,7 @@ async function runUpload(files, album) {
   $('#queue').hidden = false;
   const dir = `${PHOTO_DIR}/${album}`;
   let ok = 0;
+  const thumbs = [];
   for (const [i, file] of files.entries()) {
     $('#queueText').textContent = `${album} · Yükleniyor… ${i + 1} / ${files.length}`;
     $('#queueBar').style.width = `${(i / files.length) * 100}%`;
@@ -996,6 +1194,7 @@ async function runUpload(files, album) {
       const name = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`;
       const res = await putPhoto(`${dir}/${name}`, await toBase64(blob));
       state.photos.unshift(toPhoto(res.content));
+      await makeThumb(blob).then((svg) => thumbs.push([res.content.sha, svg]), console.error);
       saveCache();
       render();
       ok++;
@@ -1005,6 +1204,9 @@ async function runUpload(files, album) {
     }
   }
   $('#queueBar').style.width = '100%';
+  // A missing preview is harmless (the full photo is shown) and can be created later from the settings.
+  $('#queueText').textContent = 'Önizlemeler kaydediliyor…';
+  for (let i = 0; i < thumbs.length; i += THUMB_BATCH) await saveThumbs(thumbs.slice(i, i + THUMB_BATCH)).catch(console.error);
   $('#queue').hidden = true;
   state.uploading = false;
   if (ok) toast(`${ok} fotoğraf eklendi`);
@@ -1091,7 +1293,7 @@ function showCurrent() {
 
   const album = state.albumMap.get(p.album);
   $('#lbAlbumName').textContent = p.album || 'Albümsüz';
-  $('#lbAlbumCover').src = album?.cover?.url || p.url;
+  $('#lbAlbumCover').src = thumbUrl(album?.cover || p);
   $('#lbFav').dataset.favPath = p.path;
   $('#lbFav').classList.toggle('on', isFav(p));
   const isCover = album?.cover?.path === p.path;
@@ -1171,56 +1373,37 @@ function step(delta) {
   showCurrent();
 }
 
-async function downloadCurrent() {
-  const p = state.view[state.index];
-  try {
+// Phones get the share sheet (save to gallery), computers get plain downloads.
+async function downloadPhotos(photos) {
+  const read = async (p) => {
     const blob = await (await fetch(p.url)).blob();
-    const file = new File([blob], p.name, { type: blob.type });
-    if (matchMedia('(hover: none)').matches && navigator.canShare?.({ files: [file] })) {
-      await navigator.share({ files: [file] });
+    return new File([blob], p.name, { type: blob.type });
+  };
+  const save = (file) => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file);
+    a.download = file.name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  };
+  try {
+    if (photos.length > 1) toast(`${photos.length} fotoğraf hazırlanıyor…`);
+    if (matchMedia('(hover: none)').matches && navigator.canShare) {
+      const files = [];
+      for (const p of photos) files.push(await read(p));
+      if (navigator.canShare({ files })) {
+        try {
+          return await navigator.share({ files });
+        } catch (e) {
+          if (e.name === 'AbortError') return;
+        }
+      }
+      for (const file of files) { save(file); await sleep(300); }
       return;
     }
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = p.name;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  } catch (e) {
-    if (e.name !== 'AbortError') toast('İndirilemedi');
-  }
-}
-
-async function deletePhoto(p) {
-  if (!config.token) return toast('Silmek için ayarlardan token gir');
-  if (!confirm('Bu fotoğraf silinsin mi?')) return;
-  try {
-    await gh(`/contents/${encodePath(p.path)}`, {
-      method: 'DELETE',
-      body: JSON.stringify({ message: `Delete ${p.path}`, sha: p.sha, branch: config.branch }),
-    });
-    dropCachedImages([p]);
-    // Keep an up-to-date explore order stable instead of reshuffling under the open lightbox.
-    const feedFresh = state.feedKey === feedKeyOf();
-    state.photos = state.photos.filter((x) => x.path !== p.path);
-    state.view = state.view.filter((x) => x.path !== p.path);
-    if (state.photoMeta[p.path] || state.meta[p.album]?.cover === p.path) {
-      updateMeta((d) => {
-        delete d.photos?.[p.path];
-        if (d.albums?.[p.album]?.cover === p.path) delete d.albums[p.album].cover;
-      }).catch(metaFailed);
-    }
-    const fi = state.feed.findIndex((x) => x.path === p.path);
-    if (fi >= 0) {
-      state.feed.splice(fi, 1);
-      if (fi < state.feedShown) state.feedShown--;
-    }
-    if (feedFresh) state.feedKey = feedKeyOf();
-    saveCache();
-    render();
-    syncLightbox();
-    toast('Silindi');
-  } catch (e) {
-    toast(errorText(e));
+    for (const p of photos) { save(await read(p)); await sleep(300); }
+  } catch {
+    toast('İndirilemedi');
   }
 }
 
@@ -1229,25 +1412,47 @@ function dropCachedImages(photos) {
   caches.open(IMG_CACHE).then((c) => Promise.all(photos.map((p) => c.delete(p.url)))).catch(() => {});
 }
 
-// Removes many files in a single commit; one request per file would hit GitHub's rate limits.
-async function deleteFiles(paths, message) {
-  const branch = encodePath(config.branch);
-  const post = (path, body, method = 'POST') => gh(path, { method, body: JSON.stringify(body) });
+function isBusy() {
+  if (!state.uploading && !state.busy) return false;
+  toast('Önce süren işlemin bitmesini bekle');
+  return true;
+}
+
+// Resolves to true when the change was saved.
+async function runExclusive(action) {
+  if (isBusy()) return false;
+  state.busy = true;
+  try {
+    await action();
+    return true;
+  } catch (e) {
+    console.error(e);
+    toast(errorText(e));
+    return false;
+  } finally {
+    state.busy = false;
+  }
+}
+
+// Commits many file changes at once; one request per file would hit GitHub's rate limits.
+// build(files, head) gets the current files (path -> { sha }) and returns the tree entries to change.
+async function commitFiles(message, build, branch = config.branch) {
+  const ref = `heads/${encodePath(branch)}`;
+  const send = (method, path, body) => gh(path, { method, body: JSON.stringify(body) });
   for (let attempt = 0; ; attempt++) {
     try {
-      const head = (await gh(`/git/ref/heads/${branch}`)).object.sha;
-      const baseTree = (await gh(`/git/commits/${head}`)).tree.sha;
-      const { tree } = await gh(`/git/trees/${baseTree}?recursive=1`);
-      // Deleting a path that is already gone is an error, so skip those.
-      const existing = new Set(tree.map((i) => i.path));
-      const gone = paths.filter((p) => existing.has(p));
-      if (!gone.length) return;
-      const next = await post('/git/trees', {
-        base_tree: baseTree,
-        tree: gone.map((path) => ({ path, mode: '100644', type: 'blob', sha: null })),
+      const head = await gh(`/git/ref/${ref}`).then((r) => r.object.sha, (e) => {
+        if (e.status === 404 && branch === THUMB_BRANCH) return null; // created by the first preview
+        throw e;
       });
-      const commit = await post('/git/commits', { message, tree: next.sha, parents: [head] });
-      await post(`/git/refs/heads/${branch}`, { sha: commit.sha }, 'PATCH');
+      const base = head && (await gh(`/git/commits/${head}`)).tree.sha;
+      const files = base ? (await gh(`/git/trees/${base}?recursive=1`)).tree.filter((i) => i.type === 'blob') : [];
+      const entries = await build(new Map(files.map((i) => [i.path, i])), head);
+      if (!entries.length) return;
+      const tree = await send('POST', '/git/trees', { ...(base && { base_tree: base }), tree: entries });
+      const commit = await send('POST', '/git/commits', { message, tree: tree.sha, parents: head ? [head] : [] });
+      if (head) await send('PATCH', `/git/refs/${ref}`, { sha: commit.sha });
+      else await send('POST', '/git/refs', { ref: `refs/${ref}`, sha: commit.sha });
       return;
     } catch (e) {
       // The branch moved in the meantime: start over from the new head.
@@ -1257,35 +1462,140 @@ async function deleteFiles(paths, message) {
   }
 }
 
+function freePath(path, taken) {
+  const [, stem, ext] = path.match(/^(.*?)(\.[^./]*)?$/);
+  let free = path;
+  for (let n = 2; taken.has(free); n++) free = `${stem}-${n}${ext || ''}`;
+  return free;
+}
+
+// Moves or deletes photos and updates albums.json in the same commit, so they can never disagree.
+// pick(files) lists the paths, targetOf(path) gives the new path (null deletes), editMeta changes albums.json.
+async function relocate(message, pick, targetOf, editMeta) {
+  await flushMeta();
+  let moves;
+  let data;
+  await commitFiles(message, async (files, head) => {
+    moves = new Map();
+    const taken = new Set(files.keys());
+    const entries = [];
+    const put = (path, rest) => entries.push({ path, mode: '100644', type: 'blob', ...rest });
+    for (const path of pick(files)) {
+      const file = files.get(path);
+      const wanted = file && targetOf(path);
+      const to = wanted ? freePath(wanted, taken) : null;
+      moves.set(path, to);
+      if (!file) continue; // already gone, e.g. deleted on another device
+      if (to) {
+        taken.add(to);
+        put(to, { sha: file.sha });
+      }
+      put(path, { sha: null });
+    }
+    ({ data } = await fetchMeta(head));
+    const before = JSON.stringify(data);
+    editMeta?.(data);
+    for (const [from, to] of moves) {
+      if (!data.photos?.[from]) continue;
+      if (to) data.photos[to] = data.photos[from];
+      delete data.photos[from];
+    }
+    for (const [name, info] of Object.entries(data.albums || {})) {
+      if (!moves.has(info.cover)) continue;
+      const to = moves.get(info.cover);
+      if (to?.startsWith(`${PHOTO_DIR}/${name}/`)) info.cover = to;
+      else delete info.cover;
+    }
+    if (JSON.stringify(data) !== before) put(META_PATH, { content: `${JSON.stringify(data, null, 2)}\n` });
+    return entries;
+  });
+  applyMoves(moves);
+  applyMetaData(data);
+}
+
+function applyMoves(moves) {
+  const old = state.photos.filter((p) => moves.has(p.path));
+  // Keep an up-to-date explore order stable instead of reshuffling under the open lightbox.
+  const feedFresh = state.feedKey === feedKeyOf();
+  const swap = (list) => list.flatMap((p) => {
+    if (!moves.has(p.path)) return [p];
+    const to = moves.get(p.path);
+    return to ? [toPhoto({ ...p, path: to })] : [];
+  });
+  state.feedShown -= state.feed.slice(0, state.feedShown).filter((p) => moves.has(p.path) && !moves.get(p.path)).length;
+  state.photos = swap(state.photos);
+  state.view = swap(state.view);
+  state.feed = swap(state.feed);
+  if (feedFresh) state.feedKey = feedKeyOf();
+  dropCachedImages(old);
+
+  const used = new Set(state.photos.map((p) => p.sha));
+  const orphans = new Set(old.map((p) => p.sha).filter((sha) => !used.has(sha) && state.thumbs.has(sha)));
+  if (!orphans.size) return;
+  dropCachedImages([...orphans].map((sha) => ({ url: thumbUrl({ sha }) })));
+  commitFiles(`Delete ${orphans.size} previews`, (files) => [...orphans].map((sha) => `${sha}.svg`)
+    .filter((path) => files.has(path))
+    .map((path) => ({ path, mode: '100644', type: 'blob', sha: null })), THUMB_BRANCH)
+    .then(() => { orphans.forEach((sha) => state.thumbs.delete(sha)); saveCache(); })
+    .catch(console.error);
+}
+
+async function deletePhotos(photos) {
+  if (!photos.length) return false;
+  if (!config.token) return toast('Silmek için ayarlardan token gir');
+  if (!confirm(photos.length > 1 ? `${photos.length} fotoğraf kalıcı olarak silinsin mi?` : 'Bu fotoğraf silinsin mi?')) return false;
+  const paths = photos.map((p) => p.path);
+  toast('Siliniyor…');
+  return runExclusive(async () => {
+    await relocate(paths.length > 1 ? `Delete ${paths.length} photos` : `Delete ${paths[0]}`, () => paths, () => null);
+    render();
+    syncLightbox();
+    toast(paths.length > 1 ? `${paths.length} fotoğraf silindi` : 'Silindi');
+  });
+}
+
+async function movePhotos(photos) {
+  if (!photos.length) return false;
+  if (!config.token) return toast('Taşımak için ayarlardan token gir');
+  const many = photos.length > 1;
+  const sameAlbum = photos.every((p) => p.album === photos[0].album);
+  const target = await pickAlbum(many ? `${photos.length} fotoğraf hangi albüme taşınsın?` : 'Hangi albüme taşınsın?', sameAlbum ? photos[0].album : null);
+  if (!target) return false;
+  const paths = photos.filter((p) => p.album !== target).map((p) => p.path);
+  toast('Taşınıyor…');
+  return runExclusive(async () => {
+    await relocate(many ? `Move ${paths.length} photos to ${target}` : `Move ${paths[0]} to ${target}`,
+      () => paths, (path) => `${PHOTO_DIR}/${target}/${path.split('/').at(-1)}`);
+    render();
+    syncLightbox();
+    toast(many ? `${paths.length} fotoğraf “${target}” albümüne taşındı` : `“${target}” albümüne taşındı`);
+  });
+}
+
+function renameAlbum(from, to, info) {
+  const dir = `${PHOTO_DIR}/${from}/`;
+  toast('Albümün adı değiştiriliyor…');
+  return runExclusive(() => relocate(`Rename album ${from} to ${to}`,
+    (files) => [...files.keys()].filter((path) => path.startsWith(dir)),
+    (path) => `${PHOTO_DIR}/${to}/${path.slice(dir.length)}`,
+    (d) => {
+      setAlbumMeta(d, to, { ...d.albums?.[from], ...info });
+      delete d.albums[from];
+    }));
+}
+
 async function deleteAlbum(name) {
   if (!config.token) return toast('Silmek için ayarlardan token gir');
-  if (state.uploading) return toast('Önce yüklemenin bitmesini bekle');
-  const photos = state.photos.filter((p) => p.album === name);
-  const what = photos.length ? `“${name}” albümü ve içindeki ${photos.length} fotoğraf` : `“${name}” albümü`;
+  const paths = state.photos.filter((p) => p.album === name).map((p) => p.path);
+  const what = paths.length ? `“${name}” albümü ve içindeki ${paths.length} fotoğraf` : `“${name}” albümü`;
   if (!confirm(`${what} kalıcı olarak silinsin mi?`)) return;
-  const btn = $('#deleteAlbumBtn');
-  btn.disabled = true;
-  try {
-    const paths = photos.map((p) => p.path);
-    if (paths.length) {
-      toast('Albüm siliniyor…');
-      await deleteFiles(paths, `Delete album ${name}`);
-      dropCachedImages(photos);
-    }
-    const removed = new Set(paths);
-    state.photos = state.photos.filter((p) => !removed.has(p.path));
-    const saved = updateMeta((d) => {
-      delete d.albums?.[name];
-      for (const path of paths) delete d.photos?.[path];
-    }, { delay: 0 });
+  toast('Albüm siliniyor…');
+  await runExclusive(async () => {
+    await relocate(`Delete album ${name}`, () => paths, () => null, (d) => { delete d.albums?.[name]; });
     if (state.route === 'album' && state.album === name) location.replace('#/albums');
     else render();
-    await saved.then(() => toast(`“${name}” silindi`), metaFailed);
-  } catch (e) {
-    toast(errorText(e));
-  } finally {
-    btn.disabled = false;
-  }
+    toast(`“${name}” silindi`);
+  });
 }
 
 // Only the theme is removed; its albums and photos stay.
@@ -1309,44 +1619,6 @@ function syncLightbox() {
   }
 }
 
-// GitHub has no move: copy the file into the target album, then delete the original.
-async function moveCurrent() {
-  const p = state.view[state.index];
-  if (!config.token) return toast('Taşımak için ayarlardan token gir');
-  const target = await pickAlbum('Hangi albüme taşınsın?', p.album);
-  if (!target) return;
-  try {
-    const blob = await (await fetch(p.url)).blob();
-    const res = await putPhoto(`${PHOTO_DIR}/${target}/${p.name}`, await toBase64(blob));
-    await gh(`/contents/${encodePath(p.path)}`, {
-      method: 'DELETE',
-      body: JSON.stringify({ message: `Move ${p.path} to ${target}`, sha: p.sha, branch: config.branch }),
-    });
-    const moved = toPhoto(res.content);
-    const feedFresh = state.feedKey === feedKeyOf();
-    state.photos = state.photos.map((x) => (x.path === p.path ? moved : x));
-    state.feed = state.feed.map((x) => (x.path === p.path ? moved : x));
-    state.view = state.view.map((x) => (x.path === p.path ? moved : x));
-    if (feedFresh) state.feedKey = feedKeyOf();
-    // Favorite and note travel with the photo; it can no longer be the old album's cover.
-    if (state.photoMeta[p.path] || state.meta[p.album]?.cover === p.path) {
-      updateMeta((d) => {
-        if (d.photos?.[p.path]) {
-          d.photos[moved.path] = d.photos[p.path];
-          delete d.photos[p.path];
-        }
-        if (d.albums?.[p.album]?.cover === p.path) delete d.albums[p.album].cover;
-      }).catch(metaFailed);
-    }
-    saveCache();
-    render();
-    syncLightbox();
-    toast(`“${target}” albümüne taşındı`);
-  } catch (e) {
-    toast(errorText(e));
-  }
-}
-
 /* ---------- Settings ---------- */
 
 function openSettings() {
@@ -1360,6 +1632,7 @@ function openSettings() {
 }
 
 $('#storageMore').addEventListener('click', openSettings);
+$('#thumbBtn').addEventListener('click', buildThumbs);
 
 $('#settingsForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1425,7 +1698,10 @@ $('#feedAgain').addEventListener('click', reshuffleFeed);
 window.addEventListener('hashchange', () => {
   readRoute();
   state.favOnly = false;
+  state.selecting = false;
   closeLightbox(true);
+  closeSlideshow(true);
+  updateSelection();
   render();
   scrollTo(0, 0);
 });
@@ -1442,9 +1718,9 @@ $('#settingsCancel').addEventListener('click', () => $('#settings').close());
 $('#lbClose').addEventListener('click', () => closeLightbox());
 $('#lbPrev').addEventListener('click', () => step(-1));
 $('#lbNext').addEventListener('click', () => step(1));
-$('#lbDownload').addEventListener('click', downloadCurrent);
-$('#lbDelete').addEventListener('click', () => deletePhoto(state.view[state.index]));
-$('#lbMove').addEventListener('click', moveCurrent);
+$('#lbDownload').addEventListener('click', () => downloadPhotos([state.view[state.index]]));
+$('#lbDelete').addEventListener('click', () => deletePhotos([state.view[state.index]]));
+$('#lbMove').addEventListener('click', () => movePhotos([state.view[state.index]]));
 document.querySelectorAll('[data-group]').forEach((b) => b.addEventListener('click', () => {
   state.groupBy = b.dataset.group;
   try { localStorage.setItem('lg-group', JSON.stringify(state.groupBy)); } catch {}
@@ -1464,7 +1740,7 @@ $('#lbNoteEdit').addEventListener('click', () => (config.token ? setNoteEditing(
 $('#lbNoteCancel').addEventListener('click', () => setNoteEditing(false));
 $('#lbNoteSave').addEventListener('click', saveNote);
 $('#lbCover').addEventListener('click', () => (config.token ? makeCover() : toast('Kapak seçmek için ayarlardan token gir')));
-window.addEventListener('popstate', () => closeLightbox(true));
+window.addEventListener('popstate', () => { closeLightbox(true); closeSlideshow(true); });
 // Save pending hearts/notes before the app goes to the background.
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushMeta(); });
 
@@ -1615,6 +1891,8 @@ stage.addEventListener('wheel', (e) => {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closeDrawer();
+  if (slide.open) return slideKey(e);
+  if (e.key === 'Escape' && state.selecting && $('#lightbox').hidden && !document.querySelector('dialog[open]')) return setSelecting(false);
   if ($('#lightbox').hidden || e.target.closest?.('input, textarea')) return;
   if (e.key === 'Escape') (zoom.s > 1 ? resetZoom(true) : closeLightbox());
   else if (e.key === 'ArrowLeft') step(-1);
@@ -1622,6 +1900,98 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'i') $('#lbInfoBtn').click();
   else if (e.key === 'f') $('#lbFav').click();
 });
+
+/* ---------- Slideshow ---------- */
+
+const PLAY_ICON = '<svg class="i" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></svg>';
+const PAUSE_ICON = '<svg class="i" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>';
+const slide = { open: false, list: [], index: 0, paused: false, timer: null, idle: null, run: 0, lock: null };
+
+function openSlideshow() {
+  Object.assign(slide, { open: true, list: [...state.view], index: 0 });
+  document.querySelectorAll('.slide').forEach((img) => { img.classList.remove('on'); img.removeAttribute('src'); });
+  $('#slideshow').hidden = false;
+  document.body.classList.add('no-scroll');
+  history.pushState({ slideshow: true }, '');
+  $('#slideshow').requestFullscreen?.().catch(() => {});
+  keepAwake()?.then((lock) => { if (slide.open) slide.lock = lock; else lock?.release(); });
+  setSlidePaused(false);
+  showSlide(0);
+  wakeSlideBar();
+}
+
+function closeSlideshow(fromPop = false) {
+  if (!slide.open) return;
+  slide.open = false;
+  slide.run++;
+  clearTimeout(slide.timer);
+  clearTimeout(slide.idle);
+  slide.lock?.release().catch(() => {});
+  slide.lock = null;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  $('#slideshow').hidden = true;
+  document.body.classList.remove('no-scroll');
+  if (!fromPop && history.state?.slideshow) history.back();
+}
+
+// Loads into the hidden image first, so the crossfade never shows a half-loaded photo.
+async function showSlide(index) {
+  const run = ++slide.run;
+  clearTimeout(slide.timer);
+  const n = slide.list.length;
+  slide.index = (index + n) % n;
+  const photo = slide.list[slide.index];
+  const front = document.querySelector('.slide.on');
+  const back = [...document.querySelectorAll('.slide')].find((img) => img !== front);
+  back.src = photo.url;
+  await back.decode().catch(() => {});
+  if (run !== slide.run) return;
+  back.classList.add('on');
+  front?.classList.remove('on');
+  $('#slideCaption').textContent = [noteOf(photo) || caption(photo), `${slide.index + 1} / ${n}`].filter(Boolean).join(' · ');
+  makeImg(slide.list[(slide.index + 1) % n].url).loading = 'eager'; // preload
+  scheduleSlide();
+}
+
+function scheduleSlide() {
+  clearTimeout(slide.timer);
+  if (slide.open && !slide.paused) slide.timer = setTimeout(() => showSlide(slide.index + 1), SLIDE_MS);
+}
+
+function setSlidePaused(paused) {
+  slide.paused = paused;
+  const label = paused ? 'Oynat' : 'Duraklat';
+  $('#slidePause').innerHTML = paused ? PLAY_ICON : PAUSE_ICON;
+  $('#slidePause').title = label;
+  $('#slidePause').setAttribute('aria-label', label);
+  scheduleSlide();
+}
+
+function wakeSlideBar() {
+  $('#slideshow').classList.remove('idle');
+  clearTimeout(slide.idle);
+  slide.idle = setTimeout(() => $('#slideshow').classList.add('idle'), 2500);
+}
+
+function slideKey(e) {
+  wakeSlideBar();
+  if (e.key === 'Escape') closeSlideshow();
+  else if (e.key === 'ArrowLeft') showSlide(slide.index - 1);
+  else if (e.key === 'ArrowRight') showSlide(slide.index + 1);
+  else if (e.key === ' ' && !e.target.closest?.('button')) {
+    e.preventDefault();
+    setSlidePaused(!slide.paused);
+  }
+}
+
+$('#slideBtn').addEventListener('click', openSlideshow);
+$('#slidePrev').addEventListener('click', () => showSlide(slide.index - 1));
+$('#slideNext').addEventListener('click', () => showSlide(slide.index + 1));
+$('#slidePause').addEventListener('click', () => setSlidePaused(!slide.paused));
+$('#slideClose').addEventListener('click', () => closeSlideshow());
+$('#slideshow').addEventListener('pointermove', wakeSlideBar);
+$('#slideshow').addEventListener('pointerdown', wakeSlideBar);
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) closeSlideshow(); });
 
 let dragDepth = 0;
 window.addEventListener('dragenter', (e) => {
@@ -1650,7 +2020,7 @@ window.addEventListener('paste', (e) => {
 if ('serviceWorker' in navigator) {
   const hadController = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (hadController && !state.uploading) location.reload();
+    if (hadController && !state.uploading && !state.busy) location.reload();
   });
   navigator.serviceWorker.register('./sw.js');
 }
