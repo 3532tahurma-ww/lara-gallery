@@ -375,6 +375,18 @@ const caption = (photo) => (stamp(photo) ? dateFmt.format(stamp(photo)) : '');
 
 const HEART = '<svg class="i" viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg>';
 
+const TRASH = '<svg class="i" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13"/><path d="M9 7V4h6v3"/></svg>';
+
+function deleteButton(label, onDelete) {
+  const b = el('button', 'del-btn');
+  b.type = 'button';
+  b.title = label;
+  b.setAttribute('aria-label', label);
+  b.innerHTML = TRASH;
+  b.addEventListener('click', onDelete);
+  return b;
+}
+
 function heartButton(photo) {
   const b = el('button', `fav-btn${isFav(photo) ? ' on' : ''}`);
   b.type = 'button';
@@ -477,7 +489,11 @@ function renderSidebar(albums) {
   const catNames = [...cats.keys()].sort(byTr);
   $('#categoryList').replaceChildren(
     item('Tüm albümler', null, albums.length),
-    ...catNames.map((c) => item(c, c, cats.get(c))),
+    ...catNames.map((c) => {
+      const row = el('div', 'side-row');
+      row.append(item(c, c, cats.get(c)), deleteButton(`“${c}” temasını sil`, () => deleteCategory(c)));
+      return row;
+    }),
     ...(uncategorized && cats.size ? [item('Temasız', '', uncategorized)] : []),
   );
   $('#categoryOptions').replaceChildren(...catNames.map((c) => Object.assign(el('option'), { value: c })));
@@ -537,7 +553,7 @@ function albumCard(a) {
   if (a.cover) cover.append(makeImg(a.cover.url, a.label || a.name));
   else {
     const blank = el('div', 'cover-blank');
-    blank.append(Object.assign(new Image(), { src: 'icons/icon.svg', alt: '' }));
+    blank.append(Object.assign(new Image(), { src: 'sakura.svg', alt: '' }));
     cover.append(blank);
   }
   const info = el('div', 'album-info');
@@ -733,6 +749,7 @@ function renderAlbum(albums) {
 
   $('#albumTitle').textContent = favRoute ? 'Favorilerim' : unsorted ? 'Albümsüz' : name;
   $('#editAlbumBtn').hidden = favRoute || unsorted;
+  $('#deleteAlbumBtn').hidden = favRoute || !album;
   $('#backLink').href = favRoute ? '#/' : '#/albums';
   $('#backText').textContent = favRoute ? 'Ana sayfa' : 'Albümler';
   $('#emptyTitle').textContent = favRoute ? 'Henüz favorin yok' : 'Bu albüm henüz boş';
@@ -755,7 +772,9 @@ function renderAlbum(albums) {
       burst(card);
       setFav(photo, true);
     });
-    return card;
+    const wrap = el('div', 'card-wrap');
+    wrap.append(card, deleteButton('Fotoğrafı sil', () => deletePhoto(photo)));
+    return wrap;
   }));
   $('#empty').hidden = state.view.length > 0;
 }
@@ -836,6 +855,7 @@ $('#albumDialog').addEventListener('close', () => {
   done?.(null);
 });
 $('#editAlbumBtn').addEventListener('click', () => openAlbumDialog(state.album));
+$('#deleteAlbumBtn').addEventListener('click', () => deleteAlbum(state.album));
 
 $('#albumForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1170,8 +1190,7 @@ async function downloadCurrent() {
   }
 }
 
-async function deleteCurrent() {
-  const p = state.view[state.index];
+async function deletePhoto(p) {
   if (!config.token) return toast('Silmek için ayarlardan token gir');
   if (!confirm('Bu fotoğraf silinsin mi?')) return;
   try {
@@ -1179,7 +1198,7 @@ async function deleteCurrent() {
       method: 'DELETE',
       body: JSON.stringify({ message: `Delete ${p.path}`, sha: p.sha, branch: config.branch }),
     });
-    if ('caches' in window) caches.open(IMG_CACHE).then((c) => c.delete(p.url)).catch(() => {});
+    dropCachedImages([p]);
     // Keep an up-to-date explore order stable instead of reshuffling under the open lightbox.
     const feedFresh = state.feedKey === feedKeyOf();
     state.photos = state.photos.filter((x) => x.path !== p.path);
@@ -1205,7 +1224,84 @@ async function deleteCurrent() {
   }
 }
 
+function dropCachedImages(photos) {
+  if (!('caches' in window)) return;
+  caches.open(IMG_CACHE).then((c) => Promise.all(photos.map((p) => c.delete(p.url)))).catch(() => {});
+}
+
+// Removes many files in a single commit; one request per file would hit GitHub's rate limits.
+async function deleteFiles(paths, message) {
+  const branch = encodePath(config.branch);
+  const post = (path, body, method = 'POST') => gh(path, { method, body: JSON.stringify(body) });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const head = (await gh(`/git/ref/heads/${branch}`)).object.sha;
+      const baseTree = (await gh(`/git/commits/${head}`)).tree.sha;
+      const { tree } = await gh(`/git/trees/${baseTree}?recursive=1`);
+      // Deleting a path that is already gone is an error, so skip those.
+      const existing = new Set(tree.map((i) => i.path));
+      const gone = paths.filter((p) => existing.has(p));
+      if (!gone.length) return;
+      const next = await post('/git/trees', {
+        base_tree: baseTree,
+        tree: gone.map((path) => ({ path, mode: '100644', type: 'blob', sha: null })),
+      });
+      const commit = await post('/git/commits', { message, tree: next.sha, parents: [head] });
+      await post(`/git/refs/heads/${branch}`, { sha: commit.sha }, 'PATCH');
+      return;
+    } catch (e) {
+      // The branch moved in the meantime: start over from the new head.
+      if (![409, 422].includes(e.status) || attempt >= 2) throw e;
+      await sleep(600);
+    }
+  }
+}
+
+async function deleteAlbum(name) {
+  if (!config.token) return toast('Silmek için ayarlardan token gir');
+  if (state.uploading) return toast('Önce yüklemenin bitmesini bekle');
+  const photos = state.photos.filter((p) => p.album === name);
+  const what = photos.length ? `“${name}” albümü ve içindeki ${photos.length} fotoğraf` : `“${name}” albümü`;
+  if (!confirm(`${what} kalıcı olarak silinsin mi?`)) return;
+  const btn = $('#deleteAlbumBtn');
+  btn.disabled = true;
+  try {
+    const paths = photos.map((p) => p.path);
+    if (paths.length) {
+      toast('Albüm siliniyor…');
+      await deleteFiles(paths, `Delete album ${name}`);
+      dropCachedImages(photos);
+    }
+    const removed = new Set(paths);
+    state.photos = state.photos.filter((p) => !removed.has(p.path));
+    const saved = updateMeta((d) => {
+      delete d.albums?.[name];
+      for (const path of paths) delete d.photos?.[path];
+    }, { delay: 0 });
+    if (state.route === 'album' && state.album === name) location.replace('#/albums');
+    else render();
+    await saved.then(() => toast(`“${name}” silindi`), metaFailed);
+  } catch (e) {
+    toast(errorText(e));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// Only the theme is removed; its albums and photos stay.
+function deleteCategory(category) {
+  if (!config.token) return toast('Silmek için ayarlardan token gir');
+  const count = albumList().filter((a) => a.category === category).length;
+  if (!confirm(`“${category}” teması silinsin mi?\n${count} albüm temasız kalacak, fotoğraflar silinmeyecek.`)) return;
+  updateMeta((d) => {
+    for (const info of Object.values(d.albums || {})) if (info.category === category) info.category = '';
+  }, { delay: 0 }).then(() => toast(`“${category}” teması silindi`), metaFailed);
+  if (state.filter.category === category) state.filter.category = null;
+  render();
+}
+
 function syncLightbox() {
+  if ($('#lightbox').hidden) return;
   if (!state.view.length) closeLightbox();
   else {
     state.index = Math.min(state.index, state.view.length - 1);
@@ -1347,7 +1443,7 @@ $('#lbClose').addEventListener('click', () => closeLightbox());
 $('#lbPrev').addEventListener('click', () => step(-1));
 $('#lbNext').addEventListener('click', () => step(1));
 $('#lbDownload').addEventListener('click', downloadCurrent);
-$('#lbDelete').addEventListener('click', deleteCurrent);
+$('#lbDelete').addEventListener('click', () => deletePhoto(state.view[state.index]));
 $('#lbMove').addEventListener('click', moveCurrent);
 document.querySelectorAll('[data-group]').forEach((b) => b.addEventListener('click', () => {
   state.groupBy = b.dataset.group;

@@ -83,6 +83,11 @@ class Handler(SimpleHTTPRequestHandler):
         if rest.startswith('/git/trees/'):
             files = [p for p in STORE.rglob('*') if p.is_file() and IMAGE_RE.search(p.name)] if STORE.exists() else []
             return self.send_json(200, {'tree': [self.entry(p) for p in files], 'truncated': False})
+        # No real git here: a constant sha stands in for the branch head.
+        if rest.startswith('/git/ref/'):
+            return self.send_json(200, {'object': {'sha': 'local'}})
+        if rest.startswith('/git/commits/'):
+            return self.send_json(200, {'tree': {'sha': 'local'}})
         path = self.target(rest)
         if path and path.is_file():
             content = base64.b64encode(path.read_bytes()).decode()
@@ -109,6 +114,33 @@ class Handler(SimpleHTTPRequestHandler):
         path.write_bytes(base64.b64decode(body['content']))
         self.send_json(200 if existed else 201, {'content': self.entry(path)})
 
+    def do_POST(self):
+        rest = self.api_route()
+        if rest not in ('/git/trees', '/git/commits'):
+            return self.send_json(404, {'message': 'Not Found'})
+        if not self.authorized():
+            return self.send_json(401, {'message': 'Bad credentials'})
+        body = self.read_body()
+        if rest == '/git/trees':
+            # Only deletions (sha: null) are used by the app; they are applied right away.
+            for item in body['tree']:
+                path = self.target('/contents/' + item['path'])
+                if item['sha'] is None and path and path.is_file():
+                    self.remove(path)
+        self.send_json(201, {'sha': 'local'})
+
+    def do_PATCH(self):
+        if not (self.api_route() or '').startswith('/git/refs/'):
+            return self.send_json(404, {'message': 'Not Found'})
+        self.read_body()
+        self.send_json(200, {'object': {'sha': 'local'}})
+
+    def remove(self, path):
+        path.unlink()
+        # Git has no empty folders, so an emptied album disappears.
+        if path.parent != STORE and not any(path.parent.iterdir()):
+            path.parent.rmdir()
+
     def do_DELETE(self):
         rest = self.api_route()
         path = rest and self.target(rest)
@@ -118,10 +150,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(401, {'message': 'Bad credentials'})
         if self.read_body().get('sha') != self.entry(path)['sha']:
             return self.send_json(409, {'message': 'sha mismatch'})
-        path.unlink()
-        # Git has no empty folders, so an emptied album disappears.
-        if path.parent != STORE and not any(path.parent.iterdir()):
-            path.parent.rmdir()
+        self.remove(path)
         self.send_json(200, {'commit': {}})
 
 

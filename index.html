@@ -5,10 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Lara Gallery</title>
   <meta name="description" content="Küçük anılar için sıcak bir galeri">
-  <meta name="theme-color" content="#f6efe6" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#1f1915" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#fff5f8">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="sakura.svg" type="image/svg+xml">
   <link rel="icon" href="icons/icon-32.png" type="image/png" sizes="32x32">
   <link rel="apple-touch-icon" href="icons/icon-180.png" sizes="180x180">
   <meta name="mobile-web-app-capable" content="yes">
@@ -17,13 +16,14 @@
   <meta name="apple-mobile-web-app-title" content="Lara Gallery">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Nunito:wght@400;600;700&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400;0,600;0,700;1,400&family=Playfair+Display:wght@500;700&display=swap">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <div class="petals" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
   <header class="top">
     <a class="brand" href="#/">
-      <img class="brand-mark" src="icons/icon.svg" alt="" width="42" height="42">
+      <img class="brand-mark" src="sakura.svg" alt="" width="42" height="42">
       <div>
         <h1>Lara Gallery</h1>
         <p class="subtitle" id="count">Küçük anılar için sıcak bir köşe</p>
@@ -121,7 +121,7 @@
         </div>
         <div class="album-grid" id="randomGrid"></div>
         <div class="empty" id="homeEmpty" hidden>
-          <img src="icons/icon.svg" alt="" width="88" height="88">
+          <img src="sakura.svg" alt="" width="88" height="88">
           <h2>Henüz albüm yok</h2>
           <p>Sağ alttaki butonla ilk albümünü oluştur.</p>
         </div>
@@ -140,7 +140,7 @@
         </div>
         <div id="albumsBody"></div>
         <div class="empty" id="albumsEmpty" hidden>
-          <img src="icons/icon.svg" alt="" width="88" height="88">
+          <img src="sakura.svg" alt="" width="88" height="88">
           <h2 id="albumsEmptyTitle">Henüz albüm yok</h2>
           <p id="albumsEmptyText">Sağ alttaki butonla ilk albümünü oluştur.</p>
         </div>
@@ -160,7 +160,7 @@
           <button class="btn small" id="feedAgain" type="button">Yeniden karıştır</button>
         </div>
         <div class="empty" id="exploreEmpty" hidden>
-          <img src="icons/icon.svg" alt="" width="88" height="88">
+          <img src="sakura.svg" alt="" width="88" height="88">
           <h2>Keşfedecek bir şey yok</h2>
           <p>Albümlere fotoğraf ekledikçe burada belirecek.</p>
         </div>
@@ -173,15 +173,20 @@
           </a>
           <div class="album-title-row">
             <h2 id="albumTitle"></h2>
-            <button class="btn small" id="editAlbumBtn" type="button">
-              <svg class="i" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg>Düzenle
-            </button>
+            <div class="actions">
+              <button class="btn small" id="editAlbumBtn" type="button">
+                <svg class="i" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg>Düzenle
+              </button>
+              <button class="btn small danger" id="deleteAlbumBtn" type="button" title="Albümü sil" aria-label="Albümü sil">
+                <svg class="i" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13"/><path d="M9 7V4h6v3"/></svg>Sil
+              </button>
+            </div>
           </div>
           <div class="album-meta" id="albumMeta"></div>
         </div>
         <div class="grid intro" id="grid"></div>
         <section class="empty" id="empty" hidden>
-          <img src="icons/icon.svg" alt="" width="88" height="88">
+          <img src="sakura.svg" alt="" width="88" height="88">
           <h2 id="emptyTitle">Bu albüm henüz boş</h2>
           <p id="emptyText">Sağ alttaki butonla fotoğraf ekle.<br>Bilgisayardaysan sürükleyip bırakabilir ya da yapıştırabilirsin.</p>
         </section>
@@ -347,7 +352,7 @@
 
   <script>
     if (location.protocol === 'file:') {
-      document.body.innerHTML = '<main><section class="empty"><img src="icons/icon.svg" alt="" width="88" height="88">'
+      document.body.innerHTML = '<main><section class="empty"><img src="sakura.svg" alt="" width="88" height="88">'
         + '<h2>Bu sayfa doğrudan açılamaz</h2><p>Klasördeki <b>start-local.bat</b> dosyasına çift tıkla,<br>'
         + 'galeri tarayıcında kendiliğinden açılacak.</p></section></main>';
     }

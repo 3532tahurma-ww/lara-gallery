@@ -1,5 +1,5 @@
 // Bump VERSION on every deploy so clients pick up the new app shell.
-const VERSION = 'v7';
+const VERSION = 'v8';
 const SHELL_CACHE = `lg-shell-${VERSION}`;
 const RUNTIME_CACHE = 'lg-runtime';
 const IMG_CACHE = 'lg-images';
@@ -12,6 +12,8 @@ const SHELL = [
   './style.css',
   './app.js',
   './manifest.webmanifest',
+  './sakura.svg',
+  './sakura-branch.svg',
   './icons/icon.svg',
   './icons/icon-32.png',
   './icons/icon-180.png',
