@@ -449,27 +449,21 @@ dialog h2 { margin: 0; font-weight: 500; }
 .btn.primary:hover, .btn.small.primary:hover { background: var(--accent-2); }
 .btn:disabled { opacity: .6; cursor: progress; }
 
-/* Delete buttons */
+/* Delete and download buttons */
 .btn.danger, #lbDelete { color: var(--danger); }
-.del-btn {
+.round-btn {
   display: grid; place-items: center; flex: none;
   width: 36px; height: 36px; padding: 0;
   border: 0; border-radius: 50%; background: none; color: var(--muted); cursor: pointer;
-  transition: background .15s, color .15s, opacity .15s;
+  transition: background .15s, color .15s;
 }
-.del-btn:hover, .del-btn:focus-visible { background: var(--bg-2); color: var(--danger); }
-.del-btn .i { width: 17px; height: 17px; }
+.round-btn:hover, .round-btn:focus-visible { background: var(--bg-2); color: var(--accent-2); }
+.del-btn:hover, .del-btn:focus-visible { color: var(--danger); }
+.round-btn .i { width: 17px; height: 17px; }
+.theme-head .round-btn { align-self: center; margin: -8px 0 -8px auto; }
 .side-row { display: flex; align-items: center; gap: 2px; }
 .side-row .side-item { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .card-wrap { position: relative; min-width: 0; }
-.card-wrap .del-btn {
-  position: absolute; top: 14px; left: 14px; z-index: 2;
-  background: rgba(255, 255, 255, .92); color: var(--danger); box-shadow: var(--shadow);
-}
-@media (hover: hover) {
-  .card-wrap .del-btn { opacity: 0; }
-  .card-wrap:hover .del-btn, .card-wrap .del-btn:focus-visible { opacity: 1; }
-}
 
 /* Multi-select */
 .card-check {
@@ -480,7 +474,7 @@ dialog h2 { margin: 0; font-weight: 500; }
 }
 .card-check .i { width: 16px; height: 16px; stroke-width: 3; }
 body.selecting .card-check { display: grid; }
-body.selecting .card-wrap .del-btn, body.selecting .fab { display: none; }
+body.selecting .fab { display: none; }
 body.selecting .card { cursor: pointer; }
 .card-wrap.selected .card { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); background: var(--bg-2); }
 .card-wrap.selected .card-check { background: var(--accent); color: #fff; }
@@ -699,7 +693,6 @@ body[data-view='favorites'] .fab { display: none; }
   .card img { border-radius: 7px; }
   .card time { margin-top: 6px; font-size: .72rem; }
   .card-fav { top: 11px; right: 11px; }
-  .card-wrap .del-btn { top: 9px; left: 9px; width: 32px; height: 32px; }
   .fav-strip { grid-auto-columns: 112px; gap: 10px; }
   .fab { padding: 16px; }
   .fab span { display: none; }

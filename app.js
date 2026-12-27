@@ -409,13 +409,15 @@ const HEART = '<svg class="i" viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 
 
 const TRASH = '<svg class="i" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13"/><path d="M9 7V4h6v3"/></svg>';
 
-function deleteButton(label, onDelete) {
-  const b = el('button', 'del-btn');
+const DOWNLOAD = '<svg class="i" viewBox="0 0 24 24"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>';
+
+function roundButton(className, icon, label, onClick) {
+  const b = el('button', `round-btn ${className}`);
   b.type = 'button';
   b.title = label;
   b.setAttribute('aria-label', label);
-  b.innerHTML = TRASH;
-  b.addEventListener('click', onDelete);
+  b.innerHTML = icon;
+  b.addEventListener('click', onClick);
   return b;
 }
 
@@ -523,7 +525,14 @@ function renderSidebar(albums) {
     item('Tüm albümler', null, albums.length),
     ...catNames.map((c) => {
       const row = el('div', 'side-row');
-      row.append(item(c, c, cats.get(c)), deleteButton(`“${c}” temasını sil`, () => deleteCategory(c)));
+      row.append(
+        item(c, c, cats.get(c)),
+        roundButton('get-btn', DOWNLOAD, `“${c}” temasını indir`, () => {
+          if (isMobile()) closeDrawer();
+          downloadZip(c, albums.filter((a) => a.category === c).flatMap((a) => a.photos));
+        }),
+        roundButton('del-btn', TRASH, `“${c}” temasını sil`, () => deleteCategory(c)),
+      );
       return row;
     }),
     ...(uncategorized && cats.size ? [item('Temasız', '', uncategorized)] : []),
@@ -654,6 +663,10 @@ function themeSection(title, list) {
   const section = el('section', 'theme-section');
   const head = el('div', 'theme-head');
   head.append(el('h3', '', title), el('span', '', `${list.length} albüm`));
+  const photos = list.flatMap((a) => a.photos);
+  if (photos.length) {
+    head.append(roundButton('get-btn', DOWNLOAD, `“${title}” albümlerini indir`, () => downloadZip(title, photos)));
+  }
   section.append(head, albumGrid(list));
   return section;
 }
@@ -788,6 +801,7 @@ function renderAlbum(albums) {
   $('#deleteAlbumBtn').hidden = favRoute || !album;
   $('#slideBtn').hidden = state.view.length < 2;
   $('#selectBtn').hidden = !state.view.length;
+  $('#downloadAlbumBtn').hidden = !state.view.length;
   $('#backLink').href = favRoute ? '#/' : '#/albums';
   $('#backText').textContent = favRoute ? 'Ana sayfa' : 'Albümler';
   $('#emptyTitle').textContent = favRoute ? 'Henüz favorin yok' : 'Bu albüm henüz boş';
@@ -820,7 +834,7 @@ function renderAlbum(albums) {
     wrap.dataset.path = photo.path;
     const check = el('span', 'card-check');
     check.innerHTML = '<svg class="i" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
-    wrap.append(card, check, deleteButton('Fotoğrafı sil', () => deletePhotos([photo])));
+    wrap.append(card, check);
     return wrap;
   }));
   $('#empty').hidden = state.view.length > 0;
@@ -947,6 +961,7 @@ $('#albumDialog').addEventListener('close', () => {
 });
 $('#editAlbumBtn').addEventListener('click', () => openAlbumDialog(state.album));
 $('#deleteAlbumBtn').addEventListener('click', () => deleteAlbum(state.album));
+$('#downloadAlbumBtn').addEventListener('click', () => downloadZip($('#albumTitle').textContent, state.view));
 
 $('#albumForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1373,18 +1388,127 @@ function step(delta) {
   showCurrent();
 }
 
+function save(file) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = file.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
+  for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+  return n;
+});
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+// Builds an uncompressed zip (photos are already compressed). No zip64: a gallery stays under 1 GB.
+function zipWriter() {
+  const parts = [];
+  const central = [];
+  let offset = 0;
+  const record = (signature, fields, name) => {
+    const bytes = new Uint8Array(4 + fields.reduce((n, [size]) => n + size, 0) + name.length);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0, signature, true);
+    let at = 4;
+    for (const [size, value] of fields) {
+      if (size === 2) view.setUint16(at, value, true);
+      else view.setUint32(at, value, true);
+      at += size;
+    }
+    bytes.set(name, at);
+    return bytes;
+  };
+  return {
+    async add(path, blob, date) {
+      const name = new TextEncoder().encode(path);
+      const crc = crc32(new Uint8Array(await blob.arrayBuffer()));
+      const time = (date.getHours() << 11) | (date.getMinutes() << 5) | (date.getSeconds() >> 1);
+      const day = ((date.getFullYear() - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate();
+      // version, UTF-8 names, stored, time, date, crc, sizes, name length, extra length
+      const common = [[2, 20], [2, 0x800], [2, 0], [2, time], [2, day], [4, crc], [4, blob.size], [4, blob.size], [2, name.length], [2, 0]];
+      const header = record(0x04034b50, common, name);
+      central.push(record(0x02014b50, [[2, 20], ...common, [2, 0], [2, 0], [2, 0], [4, 0], [4, offset]], name));
+      parts.push(header, blob);
+      offset += header.length + blob.size;
+    },
+    finish() {
+      const size = central.reduce((n, c) => n + c.length, 0);
+      const end = record(0x06054b50, [[2, 0], [2, 0], [2, central.length], [2, central.length], [4, size], [4, offset], [2, 0]], []);
+      return new Blob([...parts, ...central, end], { type: 'application/zip' });
+    },
+  };
+}
+
+const ZIP_CONFIRM = 100 * 1048576; // ask before downloads larger than this
+
+function downloadZip(title, photos) {
+  if (!photos.length) return toast('İndirilecek fotoğraf yok');
+  if (isBusy()) return;
+  const size = sizeOf(photos);
+  if (size > ZIP_CONFIRM && !confirm(`“${title}”: ${photos.length} fotoğraf, ${formatSize(size)} indirilsin mi?`)) return;
+  toast(`${photos.length} fotoğraf hazırlanıyor…`);
+  uploadChain = uploadChain.then(() => runZip(title, [...photos]));
+}
+
+// Photos from several albums are put in one folder per album.
+async function runZip(title, photos) {
+  const safe = (name) => name.replace(/[<>:"/\\|?*]/g, '_');
+  const folders = new Set(photos.map((p) => p.album)).size > 1;
+  const zip = zipWriter();
+  const taken = new Set();
+  const queue = [...photos];
+  let done = 0;
+  let failed = 0;
+  state.uploading = true;
+  $('#queue').hidden = false;
+  const progress = () => {
+    $('#queueText').textContent = `${title} · İndiriliyor… ${done} / ${photos.length} (sayfayı kapatma)`;
+    $('#queueBar').style.width = `${(done / photos.length) * 100}%`;
+  };
+  progress();
+  const lock = await keepAwake();
+  const worker = async () => {
+    for (let p = queue.shift(); p; p = queue.shift()) {
+      try {
+        const blob = await readPhoto(p);
+        const path = freePath(`${folders ? `${safe(p.album || 'Albümsüz')}/` : ''}${safe(p.name)}`, taken);
+        taken.add(path);
+        await zip.add(path, blob, new Date(stamp(p) || Date.now()));
+      } catch (e) {
+        console.error(p.path, e);
+        failed++;
+      }
+      done++;
+      progress();
+    }
+  };
+  try {
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    if (failed === photos.length) return toast('İndirilemedi');
+    save(new File([zip.finish()], `${safe(title)}.zip`, { type: 'application/zip' }));
+    toast(failed ? `İndirildi, ${failed} fotoğraf alınamadı` : `“${title}” indirildi`);
+  } catch (e) {
+    console.error(e);
+    toast('İndirilemedi');
+  } finally {
+    lock?.release().catch(() => {});
+    $('#queue').hidden = true;
+    state.uploading = false;
+  }
+}
+
 // Phones get the share sheet (save to gallery), computers get plain downloads.
 async function downloadPhotos(photos) {
   const read = async (p) => {
     const blob = await (await fetch(p.url)).blob();
     return new File([blob], p.name, { type: blob.type });
-  };
-  const save = (file) => {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(file);
-    a.download = file.name;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   };
   try {
     if (photos.length > 1) toast(`${photos.length} fotoğraf hazırlanıyor…`);
