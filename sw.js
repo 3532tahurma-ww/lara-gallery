@@ -1,5 +1,5 @@
 // Bump VERSION on every deploy so clients pick up the new app shell.
-const VERSION = 'v10';
+const VERSION = 'v11';
 const SHELL_CACHE = `lg-shell-${VERSION}`;
 const RUNTIME_CACHE = 'lg-runtime';
 const IMG_CACHE = 'lg-images';
@@ -33,7 +33,7 @@ self.addEventListener('activate', (e) => {
   const keep = [SHELL_CACHE, RUNTIME_CACHE, IMG_CACHE, SHARE_CACHE];
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => !keep.includes(k)).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('lg-') && !keep.includes(k)).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
